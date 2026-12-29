@@ -1,3 +1,5 @@
+**Simantic fork** · [Drive an ESP32-C3 running esp-open-radio and a Zephyr nRF52840 from AutoPTS](tools/pyrite/README.md). Both firmware images run in Pyrite. The demo uses the AutoPTS BTP API and requires no PTS server.
+
 # Getting Started
 
 ## Table of Contents

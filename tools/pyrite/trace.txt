@@ -1,0 +1,21 @@
+Pyrite simulated BLE · selected frames in capture order
+
+ESP32-C3 02b200000022 / nRF52840 d90e61e9e16c
+[1] ESP started advertising OpenRadio-53fd57
+    Nordic connected and read OpenRadio-53fd57 over GATT
+    ESP terminated the link, both radios confirmed
+[2] ESP started advertising OpenRadio-4ecf83
+    Nordic connected and read OpenRadio-4ecf83 over GATT
+    ESP terminated the link, both radios confirmed
+PASS  Two BTP endpoints, two links and two verified reads  dual-3
+
+001 [esp] [1.822901s] (ble0) BLE Tx ch=37 phy=1M from=esp.radio len=33 data=D6 BE 89 8E 20 1B 22 00 00 00 B2 02 02 01 06 11 09 4F 70 65 6E 52 61 64 69 6F 2D 35 33 66 64 35 37
+017 [nordic] [1.995535s] (ble0) BLE Tx ch=37 phy=1M from=nordic.radio len=40 data=D6 BE 89 8E 65 22 6C E1 E9 61 0E D9 22 00 00 00 B2 02 20 BF EA 8C FF B2 50 01 00 00 28 00 00 00 90 01 FF FF FF FF 1F A6
+054 [nordic] [2.397135s] (ble0) BLE Tx ch=24 phy=1M from=nordic.radio len=17 data=20 BF EA 8C 02 0B 07 00 04 00 08 01 00 FF FF 00 2A
+057 [esp] [2.447364s] (ble0) BLE Tx ch=22 phy=1M from=esp.radio len=30 data=20 BF EA 8C 1A 18 14 00 04 00 09 12 03 00 4F 70 65 6E 52 61 64 69 6F 2D 35 33 66 64 35 37
+075 [esp] [2.697364s] (ble0) BLE Tx ch=20 phy=1M from=esp.radio len=8 data=20 BF EA 8C 17 02 02 13
+081 [esp] [3.233839s] (ble0) BLE Tx ch=37 phy=1M from=esp.radio len=33 data=D6 BE 89 8E 20 1B 22 00 00 00 B2 02 02 01 06 11 09 4F 70 65 6E 52 61 64 69 6F 2D 34 65 63 66 38 33
+094 [nordic] [3.383660s] (ble0) BLE Tx ch=37 phy=1M from=nordic.radio len=40 data=D6 BE 89 8E 65 22 6C E1 E9 61 0E D9 22 00 00 00 B2 02 9D 1F AA 12 4B 92 BF 01 00 00 28 00 00 00 90 01 FF FF FF FF 1F A8
+131 [nordic] [3.785260s] (ble0) BLE Tx ch=24 phy=1M from=nordic.radio len=17 data=9D 1F AA 12 02 0B 07 00 04 00 08 01 00 FF FF 00 2A
+134 [esp] [3.835489s] (ble0) BLE Tx ch=8 phy=1M from=esp.radio len=30 data=9D 1F AA 12 1A 18 14 00 04 00 09 12 03 00 4F 70 65 6E 52 61 64 69 6F 2D 34 65 63 66 38 33
+150 [esp] [4.035489s] (ble0) BLE Tx ch=5 phy=1M from=esp.radio len=8 data=9D 1F AA 12 1B 02 02 13
