@@ -1,4 +1,10 @@
-**Simantic fork** · [Drive an ESP32-C3 running esp-open-radio and a Zephyr nRF52840 from AutoPTS](tools/pyrite/README.md). Both firmware images run in Pyrite. The demo uses the AutoPTS BTP API and requires no PTS server.
+# AutoPTS on both sides of a BLE link
+
+![Pyrite packet replay showing an ESP32-C3 advertising two different names and a Zephyr nRF52840 reading each name over GATT](tools/pyrite/autopts-both-sides.gif)
+
+This Simantic fork uses the AutoPTS BTP API to control two simulated radios in Pyrite. The ESP32-C3 runs NimBLE on [esp-open-radio](https://github.com/simantic-dev/esp-open-radio). The nRF52840 runs Zephyr. After the ESP disconnects, the two reconnect and repeat the test with a new name.
+
+[Run the demo without a PTS server](tools/pyrite/README.md) · [Inspect the captured packets](tools/pyrite/trace.txt)
 
 # Getting Started
 
