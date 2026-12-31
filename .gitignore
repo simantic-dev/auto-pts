@@ -18,3 +18,5 @@ venv
 
 # Generated when running pytest ./test/unittests.py
 test/mocks/bluetooth-qualification/
+
+/build/

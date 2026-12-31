@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import secrets
 import socket
 import subprocess
@@ -63,12 +64,94 @@ class Pair:
                 time.sleep(0.01)
 
 
-def exercise(pair: Pair) -> None:
-    """Send fresh names to the ESP and verify them over BLE from Zephyr."""
+def discover_handle(peripheral: str, uuid: str) -> int:
+    """Find the only value handle for a 128-bit hex UUID on the ESP public address."""
+    btp.gattc_disc_chrc_uuid(Addr.le_public, peripheral, 1, 65535, uuid)
+    chars = btp.gattc_disc_chrc_uuid_rsp()
+    if len(chars) != 1 or chars[0].uuid != uuid or not chars[0].value_handle:
+        raise RuntimeError(f"Expected one characteristic for {uuid}")
+    return chars[0].value_handle
+
+
+def check_read(peripheral: str, handle: int, expected: bytes | None, *, encrypted: bool = False) -> None:
+    """Check the ESP handle against expected bytes or an empty security denial for None.
+
+    On an encrypted link only insufficient authentication is a valid denial.
+    """
+    btp.gattc_read(Addr.le_public, peripheral, handle)
+    status, (value,) = btp.gattc_read_rsp()
+    print(f"    handle={handle} ATT=0x{status:02x} bytes={len(value)}")
+    if expected is None:
+        allowed = (0x05,) if encrypted else (0x05, 0x0F)
+        if status not in allowed or value:
+            raise RuntimeError(f"Expected a security denial without data on handle {handle}")
+    elif status or value != expected:
+        raise RuntimeError(f"Unexpected value or read error on handle {handle}")
+
+
+def check_access(pair: Pair, peripheral: str, central: str, name: bytes, attempt: int) -> None:
+    """Test the current ESP/Nordic link before and after requesting level 2.
+
+    peripheral and central are BTP address strings. Both values must match the fresh
+    synthetic name when readable. Only attempt 1 writes the subscription. The Nordic worker sends all client commands.
+    """
+    esp = pair.select_iut("esp").gap
+    nordic = pair.select_iut("nordic").gap
+    encrypted = discover_handle(peripheral, "6F70656E626C65000000000000000002")
+    authenticated = discover_handle(peripheral, "6F70656E626C65000000000000000004")
+    if authenticated < encrypted + 3:
+        raise RuntimeError("Expected space for a subscription descriptor between the two value handles")
+    btp.gattc_disc_all_desc(Addr.le_public, peripheral, encrypted + 1, authenticated - 2)
+    descriptors = btp.gattc_disc_all_desc_rsp()
+    if len(descriptors) != 1 or descriptors[0].uuid != "2902":
+        raise RuntimeError("Expected the encrypted characteristic's subscription descriptor")
+    cccd = descriptors[0].handle
+    print(f"    Before encryption (encrypted={encrypted}, authenticated={authenticated}, CCCD={cccd})")
+    check_read(peripheral, encrypted, None)
+    check_read(peripheral, authenticated, None)
+    if nordic.connections[peripheral].sec_level >= 2 or esp.connections[central].sec_level >= 2:
+        raise RuntimeError("Unexpected encryption before the security request")
+    nordic.encryption_change_rcvd.data = None
+    # Zephyr's PAIR command requests level 2. On reconnect it can use an existing bond.
+    btp.gap_pair(peripheral, Addr.le_public)
+    for side, gap, peer in (("Nordic", nordic, peripheral), ("ESP", esp, central)):
+        level = gap.gap_wait_for_sec_lvl_change(min_level=2, addr=peer)
+        if level != 2:
+            raise RuntimeError(f"{side} security level {level}, expected 2")
+    change = nordic.gap_wait_for_encryption_change()
+    if change != (Addr.le_public, peripheral, 1, 16):
+        raise RuntimeError(f"Unexpected Nordic encryption change: {change}")
+    print("    Both peers report level 2, Nordic reports a 16-byte key")
+    check_read(peripheral, encrypted, name)
+    check_read(peripheral, authenticated, None, encrypted=True)
+    if attempt == 1:
+        btp.gattc_write(Addr.le_public, peripheral, cccd, b"\x01\x00")
+        btp.gattc_write_rsp(store_rsp=True)
+        if btp.get_verify_values() != [""]:
+            raise RuntimeError("Subscription write failed")
+    check_read(peripheral, cccd, b"\x01\x00")
+
+
+def verify_restoration(console: str) -> None:
+    """Require a new bond followed by NimBLE subscription restoration in the ESP UART0 log."""
+    events = re.findall(r"^\[esp\] \[[0-9.]+s\] \(uart0\) SEC: (.+)$", console, re.MULTILINE)
+    expected = [
+        "known_peer=0", "encrypted bonded=1", "subscription written",
+        "known_peer=1", "encrypted bonded=1", "subscription restored",
+    ]
+    if events != expected:
+        raise RuntimeError(f"Missing or unexpected ESP bond events: {events}")
+    print("    ESP recognized the peer and restored the first link's subscription")
+
+
+def exercise(pair: Pair, security: bool = False) -> None:
+    """Run two links on the attached pair. With security enabled also check both access policies."""
     esp = pair.select_iut("esp").gap
     nordic = pair.select_iut("nordic").gap
     peripheral, central = esp.iut_addr_get_str(), nordic.iut_addr_get_str()
     print(f"ESP32-C3 {peripheral} / nRF52840 {central}")
+    if security:
+        btp.gap_set_bondable_on()
     for attempt in (1, 2):
         name = f"OpenRadio-{secrets.token_hex(3)}".encode()
         pair.select_iut("esp")
@@ -94,6 +177,8 @@ def exercise(pair: Pair) -> None:
         if len(result) != 2 or bytes.fromhex(result[1]) != name:
             raise RuntimeError(f"Wrong GATT Device Name response: {result}")
         print(f"    Nordic connected and read {name.decode()} over GATT")
+        if security:
+            check_access(pair, peripheral, central, name, attempt)
         pair.select_iut("esp")
         btp.gap_disconnect(central, esp.connections[central].addr_type)
         if not esp.wait_for_disconnection(3, addr=central) or not nordic.wait_for_disconnection(3, addr=peripheral):
@@ -101,8 +186,11 @@ def exercise(pair: Pair) -> None:
         print("    ESP terminated the link, both radios confirmed")
 
 
-def run(sim: str, zephyr: Path, esp: Path, logs: Path) -> None:
-    """Launch two firmware ELFs under sim and save BTP and BLE traces in a fresh directory."""
+def run(sim: str, zephyr: Path, esp: Path, logs: Path, security: bool = False) -> None:
+    """Run the Zephyr and ESP ELFs with the sim executable and save traces in a new logs directory.
+
+    With security enabled, also require an in-memory bond and subscription restoration.
+    """
     logs.mkdir(parents=True, exist_ok=False)
     board = logs / "esp.board"
     board.write_text('efuse:\n    MacAddress: "02:b2:00:00:00:20"\n')
@@ -119,10 +207,12 @@ def run(sim: str, zephyr: Path, esp: Path, logs: Path) -> None:
             ports[name] = sock.getsockname()[1]
             media.append({"type": "uart", "connect": [f"{name}.{uart}"], "bridge": f"tcp:{ports[name]}"})
     scenario = logs / "pair.yaml"
-    scenario.write_text(json.dumps({"machines": machines, "media": media, "timeout": 12}, indent=2))
+    scenario.write_text(json.dumps({"machines": machines, "media": media, "timeout": 16 if security else 12}, indent=2))
     pair = Pair()
     btp.init(lambda: pair)
     command = [sim, "run", "--scenario", scenario, "--frames", logs / "ble.log", "--frames-only", "ble"]
+    if security:
+        command.extend(["--ascii", "esp.uart0"])
     with (logs / "sim.log").open("w") as log, subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as process:
         try:
             with ExitStack() as resources:
@@ -137,12 +227,14 @@ def run(sim: str, zephyr: Path, esp: Path, logs: Path) -> None:
                     btp.gap_read_controller_info()
                 pair.select_iut("nordic")
                 btp.core_reg_svc_gatt()
-                exercise(pair)
-            if process.wait(timeout=25):
+                exercise(pair, security)
+            if process.wait(timeout=60 if security else 25):
                 raise RuntimeError("Simulator failed")
         finally:
             if process.poll() is None:
                 process.kill()
+    if security:
+        verify_restoration((logs / "sim.log").read_text())
     frames = (logs / "ble.log").read_text()
     for name in machines:
         if f"from={name}.radio " not in frames:
@@ -155,6 +247,8 @@ if __name__ == "__main__":
     parser.add_argument("esp", type=Path)
     parser.add_argument("logs", type=Path)
     parser.add_argument("--sim", default="sim")
+    parser.add_argument("--security", action="store_true", help="Check encrypted and authenticated read permissions")
     args = parser.parse_args()
-    run(args.sim, args.zephyr, args.esp, args.logs)
-    print(f"PASS  Two BTP endpoints, two links and two verified reads  {args.logs}")
+    run(args.sim, args.zephyr, args.esp, args.logs, args.security)
+    case = "GATT permissions" if args.security else "Device Name"
+    print(f"PASS  Two BTP endpoints, two links, {case}  {args.logs}")

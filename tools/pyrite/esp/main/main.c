@@ -1,4 +1,5 @@
 // Bluetooth Tester Protocol peripheral for the Pyrite two-radio demo.
+#include <stdio.h>
 #include <string.h>
 #include "driver/uart.h"
 #include "esp_mac.h"
@@ -33,13 +34,38 @@ static void send_frame(uint8_t service, uint8_t opcode, uint8_t index,
     uart_write_bytes(UART_NUM_1, frame, sizeof(h) + len);
 }
 
-#define BASE_SETTINGS (BIT(BTP_GAP_SETTINGS_LE) | BIT(BTP_GAP_SETTINGS_POWERED) | BIT(BTP_GAP_SETTINGS_CONNECTABLE))
+#define BASE_SETTINGS (BIT(BTP_GAP_SETTINGS_BONDABLE) | BIT(BTP_GAP_SETTINGS_LE) | BIT(BTP_GAP_SETTINGS_POWERED) | BIT(BTP_GAP_SETTINGS_CONNECTABLE))
 #define ADVERTISING BIT(BTP_GAP_SETTINGS_ADVERTISING)
 
 static uint32_t settings(void)
 {
     return BASE_SETTINGS | (ble_gap_adv_active() ? ADVERTISING : 0);
 }
+
+// Reuse the fresh, synthetic Device Name as the expected value. No secrets on either link.
+static int read_name(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    const char *name = ble_svc_gap_device_name();
+    return os_mbuf_append(ctxt->om, name, strlen(name)) ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
+}
+
+#define RADIO_UUID(id) BLE_UUID128_DECLARE(id, 0, 0, 0, 0, 0, 0, 0, 0, 0x65, 0x6c, 0x62, 0x6e, 0x65, 0x70, 0x6f)
+
+static uint16_t encrypted_handle;
+static const struct ble_gatt_svc_def services[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = RADIO_UUID(1),
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            { .uuid = RADIO_UUID(2), .access_cb = read_name, .val_handle = &encrypted_handle,
+              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY },
+            { .uuid = RADIO_UUID(4), .access_cb = read_name,
+              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_READ_AUTHEN },
+            { 0 },
+        },
+    },
+    { 0 },
+};
 
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
@@ -48,11 +74,34 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         send_frame(GAP, BTP_GAP_EV_NEW_SETTINGS, 0, &current, sizeof(current));
         struct ble_gap_conn_desc d;
         if (!event->connect.status && !ble_gap_conn_find(event->connect.conn_handle, &d)) {
+            ble_addr_t peer;
+            int count = 0;
+            int rc = ble_store_util_bonded_peers(&peer, &count, 1);
+            int known = rc ? -1 : count == 1 && !ble_addr_cmp(&peer, &d.peer_id_addr);
+            printf("SEC: known_peer=%d\n", known);
             struct btp_gap_device_connected_ev ev = {
                 .address = d.peer_ota_addr, .conn_itvl = d.conn_itvl,
                 .conn_latency = d.conn_latency, .supervision_timeout = d.supervision_timeout,
             };
             send_frame(GAP, BTP_GAP_EV_DEVICE_CONNECTED, 0, &ev, sizeof(ev));
+        }
+    } else if (event->type == BLE_GAP_EVENT_REPEAT_PAIRING) {
+        puts("SEC: repeat pairing refused");
+        return BLE_GAP_REPEAT_PAIRING_IGNORE;
+    } else if (event->type == BLE_GAP_EVENT_SUBSCRIBE && event->subscribe.attr_handle == encrypted_handle
+               && event->subscribe.cur_notify) {
+        if (event->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_RESTORE) {
+            puts("SEC: subscription restored");
+        } else if (event->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_WRITE) {
+            puts("SEC: subscription written");
+        }
+    } else if (event->type == BLE_GAP_EVENT_ENC_CHANGE) {
+        struct ble_gap_conn_desc d;
+        if (!event->enc_change.status && !ble_gap_conn_find(event->enc_change.conn_handle, &d)
+                && d.sec_state.encrypted && !d.sec_state.authenticated) {
+            printf("SEC: encrypted bonded=%d\n", d.sec_state.bonded);
+            struct btp_gap_sec_level_changed_ev ev = { .address = d.peer_ota_addr, .level = 2 };
+            send_frame(GAP, BTP_GAP_EV_SEC_LEVEL_CHANGED, 0, &ev, sizeof(ev));
         }
     } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
         const ble_addr_t *peer = &event->disconnect.conn.peer_ota_addr;
@@ -180,8 +229,17 @@ void app_main(void)
     ESP_ERROR_CHECK(blecore_nimble_init(address));
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.sync_cb = ready;
+    // Just Works. Keep the bond in RAM so the second link can restore encryption.
+    ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_mitm = 0;
+    ble_hs_cfg.sm_sc = 1;
     ble_svc_gap_init();
     ble_svc_gatt_init();
+    ESP_ERROR_CHECK(ble_gatts_count_cfg(services));
+    ESP_ERROR_CHECK(ble_gatts_add_svcs(services));
     tester = xTaskGetCurrentTaskHandle();
     nimble_port_freertos_init(host_task);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
