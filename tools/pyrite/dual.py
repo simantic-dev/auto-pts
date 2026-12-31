@@ -13,7 +13,7 @@ from threading import local
 
 from autopts.ptsprojects.stack.common import wait_for_event
 from autopts.ptsprojects.stack.stack import Stack
-from autopts.pybtp import btp
+from autopts.pybtp import btp, defs
 from autopts.pybtp.iutctl_common import BTPSocket, BTPWorker
 from autopts.pybtp.transport import SocketClientTransport
 from autopts.pybtp.types import Addr
@@ -89,8 +89,22 @@ def check_read(peripheral: str, handle: int, expected: bytes | None, *, encrypte
         raise RuntimeError(f"Unexpected value or read error on handle {handle}")
 
 
-def check_access(pair: Pair, peripheral: str, central: str, name: bytes, attempt: int) -> None:
-    """Test the current ESP/Nordic link before and after requesting level 2.
+def confirm_numbers(pair: Pair, peripheral: str, central: str) -> None:
+    """Compare both fresh BTP prompts for this single link, without printing the numbers."""
+    esp = pair.select_iut("esp").gap
+    nordic = pair.select_iut("nordic").gap
+    left, right = esp.get_passkey(timeout=10), nordic.get_passkey(timeout=10)
+    if not left or left != right or not re.fullmatch(r"[0-9]{6}", left):
+        raise RuntimeError("Missing or mismatched numeric comparison prompts")
+    btp.gap_passkey_confirm_response(peripheral, Addr.le_public, left)
+    pair.select_iut("esp")
+    btp.gap_passkey_confirm_response(central, esp.connections[central].addr_type, right)
+    pair.select_iut("nordic")
+    print("    Numeric comparison matched on both hosts")
+
+
+def check_access(pair: Pair, peripheral: str, central: str, name: bytes, attempt: int, lifecycle: bool) -> None:
+    """Check GATT on both sides of level 2 or level 4 in the lifecycle test.
 
     peripheral and central are BTP address strings. Both values must match the fresh
     synthetic name when readable. Only attempt 1 writes the subscription. The Nordic worker sends all client commands.
@@ -112,49 +126,85 @@ def check_access(pair: Pair, peripheral: str, central: str, name: bytes, attempt
     if nordic.connections[peripheral].sec_level >= 2 or esp.connections[central].sec_level >= 2:
         raise RuntimeError("Unexpected encryption before the security request")
     nordic.encryption_change_rcvd.data = None
-    # Zephyr's PAIR command requests level 2. On reconnect it can use an existing bond.
-    btp.gap_pair(peripheral, Addr.le_public)
+    required = 4 if lifecycle else 2
+    if lifecycle:
+        esp.passkey.data = nordic.passkey.data = None
+        btp.gap_pair_v2(peripheral, Addr.le_public, level=required)
+        if attempt != 2:
+            confirm_numbers(pair, peripheral, central)
+    else:
+        btp.gap_pair(peripheral, Addr.le_public)
+    # BTP waits use wall time. A busy build host may need several seconds per simulated second.
     for side, gap, peer in (("Nordic", nordic, peripheral), ("ESP", esp, central)):
-        level = gap.gap_wait_for_sec_lvl_change(min_level=2, addr=peer)
-        if level != 2:
-            raise RuntimeError(f"{side} security level {level}, expected 2")
+        level = gap.gap_wait_for_sec_lvl_change(min_level=2, addr=peer, timeout=20)
+        if level != required:
+            raise RuntimeError(f"{side} security level {level}, expected {required}")
     change = nordic.gap_wait_for_encryption_change()
     if change != (Addr.le_public, peripheral, 1, 16):
         raise RuntimeError(f"Unexpected Nordic encryption change: {change}")
-    print("    Both peers report level 2, Nordic reports a 16-byte key")
+    print(f"    Both peers report level {required}, Nordic reports a 16-byte key")
     check_read(peripheral, encrypted, name)
-    check_read(peripheral, authenticated, None, encrypted=True)
+    check_read(peripheral, authenticated, name if lifecycle else None, encrypted=True)
     if attempt == 1:
         btp.gattc_write(Addr.le_public, peripheral, cccd, b"\x01\x00")
         btp.gattc_write_rsp(store_rsp=True)
         if btp.get_verify_values() != [""]:
             raise RuntimeError("Subscription write failed")
-    check_read(peripheral, cccd, b"\x01\x00")
+    subscription = b"\x00\x00" if attempt == 3 else b"\x01\x00"
+    check_read(peripheral, cccd, subscription)
+    print(f"    Subscription enabled={bool(subscription[0])}")
 
 
-def verify_restoration(console: str) -> None:
+def verify_restoration(console: str, lifecycle: bool = False) -> None:
     """Require a new bond followed by NimBLE subscription restoration in the ESP UART0 log."""
     events = re.findall(r"^\[esp\] \[[0-9.]+s\] \(uart0\) SEC: (.+)$", console, re.MULTILINE)
-    expected = [
-        "known_peer=0", "encrypted bonded=1", "subscription written",
-        "known_peer=1", "encrypted bonded=1", "subscription restored",
-    ]
+    new_bond = ["known_peer=0"]
+    if lifecycle:
+        new_bond.append("numeric comparison")
+    new_bond.append("encrypted bonded=1")
+    expected = [*new_bond, "subscription written"]
+    if lifecycle:
+        expected.append("software restart")
+    expected.extend(["known_peer=1", "encrypted bonded=1", "subscription restored"])
+    if lifecycle:
+        expected.extend(["bond deleted", "software restart", *new_bond])
     if events != expected:
         raise RuntimeError(f"Missing or unexpected ESP bond events: {events}")
-    print("    ESP recognized the peer and restored the first link's subscription")
+    print("    ESP restored the subscription on link 2")
+    if lifecycle:
+        print("    After deletion and restart, link 3 used a fresh bond and no prior subscription")
 
 
-def exercise(pair: Pair, security: bool = False) -> None:
-    """Run two links on the attached pair. With security enabled also check both access policies."""
+def restart_esp(pair: Pair, peripheral: str) -> None:
+    """Restart only the ESP, register GAP again and verify the public identity survived."""
+    stack = pair.select_iut("esp")
+    btp.gap_reset()
+    if not stack.core.wait_iut_ready_ev(10):
+        raise TimeoutError("ESP did not return after software reset")
+    btp.core_reg_svc_gap()
+    btp.gap_read_controller_info()
+    if stack.gap.iut_addr_get_str() != peripheral:
+        raise RuntimeError("ESP identity changed after restart")
+    print("    ESP booted again with the same identity")
+
+
+def exercise(pair: Pair, security: bool = False, lifecycle: bool = False) -> None:
+    """Exercise both peers, optionally checking Just Works or a three-link authenticated lifecycle."""
     esp = pair.select_iut("esp").gap
     nordic = pair.select_iut("nordic").gap
     peripheral, central = esp.iut_addr_get_str(), nordic.iut_addr_get_str()
     print(f"ESP32-C3 {peripheral} / nRF52840 {central}")
+    security = security or lifecycle
     if security:
         btp.gap_set_bondable_on()
-    for attempt in (1, 2):
+    if lifecycle:
+        btp.gap_set_io_capability(defs.GAP_IO_CAP_DISPLAY_YESNO)
+    attempts = (1, 2, 3) if lifecycle else (1, 2)
+    for attempt in attempts:
         name = f"OpenRadio-{secrets.token_hex(3)}".encode()
         pair.select_iut("esp")
+        if lifecycle:
+            btp.gap_set_io_capability(defs.GAP_IO_CAP_DISPLAY_YESNO)
         btp.gap_start_advertising(ad={9: name})
         print(f"[{attempt}] ESP started advertising {name.decode()}")
         pair.select_iut("nordic")
@@ -178,22 +228,31 @@ def exercise(pair: Pair, security: bool = False) -> None:
             raise RuntimeError(f"Wrong GATT Device Name response: {result}")
         print(f"    Nordic connected and read {name.decode()} over GATT")
         if security:
-            check_access(pair, peripheral, central, name, attempt)
+            check_access(pair, peripheral, central, name, attempt, lifecycle)
         pair.select_iut("esp")
-        btp.gap_disconnect(central, esp.connections[central].addr_type)
+        central_type = esp.connections[central].addr_type
+        btp.gap_disconnect(central, central_type)
         if not esp.wait_for_disconnection(3, addr=central) or not nordic.wait_for_disconnection(3, addr=peripheral):
             raise TimeoutError("Both radios must report disconnection")
         print("    ESP terminated the link, both radios confirmed")
+        if lifecycle and attempt < 3:
+            if attempt == 2:
+                btp.gap_unpair(central, central_type)
+                pair.select_iut("nordic")
+                btp.gap_unpair(peripheral, Addr.le_public)
+                print("    Both hosts deleted their bond")
+            restart_esp(pair, peripheral)
 
 
-def run(sim: str, zephyr: Path, esp: Path, logs: Path, security: bool = False) -> None:
+def run(sim: str, zephyr: Path, esp: Path, logs: Path, security: bool = False, lifecycle: bool = False) -> None:
     """Run the Zephyr and ESP ELFs with the sim executable and save traces in a new logs directory.
 
-    With security enabled, also require an in-memory bond and subscription restoration.
+    Security checks a same-boot bond. Lifecycle also verifies restoration and deletion across resets.
     """
-    logs.mkdir(parents=True, exist_ok=False)
+    security = security or lifecycle
+    logs.mkdir(mode=0o700, parents=True, exist_ok=False)
     board = logs / "esp.board"
-    board.write_text('efuse:\n    MacAddress: "02:b2:00:00:00:20"\n')
+    board.write_text('cpu:\n    ResetVector: 0x40000000\nefuse:\n    MacAddress: "02:b2:00:00:00:20"\n')
     machines = {
         "esp": {"mcu": "ESP32-C3", "elf": str(esp.resolve(strict=True)), "overlay": str(board.resolve())},
         "nordic": {"mcu": "NRF52840QIAA", "elf": str(zephyr.resolve(strict=True))},
@@ -207,7 +266,8 @@ def run(sim: str, zephyr: Path, esp: Path, logs: Path, security: bool = False) -
             ports[name] = sock.getsockname()[1]
             media.append({"type": "uart", "connect": [f"{name}.{uart}"], "bridge": f"tcp:{ports[name]}"})
     scenario = logs / "pair.yaml"
-    scenario.write_text(json.dumps({"machines": machines, "media": media, "timeout": 16 if security else 12}, indent=2))
+    timeout = 21 if lifecycle else 16 if security else 12
+    scenario.write_text(json.dumps({"machines": machines, "media": media, "timeout": timeout}, indent=2))
     pair = Pair()
     btp.init(lambda: pair)
     command = [sim, "run", "--scenario", scenario, "--frames", logs / "ble.log", "--frames-only", "ble"]
@@ -227,14 +287,14 @@ def run(sim: str, zephyr: Path, esp: Path, logs: Path, security: bool = False) -
                     btp.gap_read_controller_info()
                 pair.select_iut("nordic")
                 btp.core_reg_svc_gatt()
-                exercise(pair, security)
+                exercise(pair, security, lifecycle)
             if process.wait(timeout=60 if security else 25):
                 raise RuntimeError("Simulator failed")
         finally:
             if process.poll() is None:
                 process.kill()
     if security:
-        verify_restoration((logs / "sim.log").read_text())
+        verify_restoration((logs / "sim.log").read_text(), lifecycle)
     frames = (logs / "ble.log").read_text()
     for name in machines:
         if f"from={name}.radio " not in frames:
@@ -247,8 +307,11 @@ if __name__ == "__main__":
     parser.add_argument("esp", type=Path)
     parser.add_argument("logs", type=Path)
     parser.add_argument("--sim", default="sim")
-    parser.add_argument("--security", action="store_true", help="Check encrypted and authenticated read permissions")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--lifecycle", action="store_true", help="Authenticated pairing, ESP reboot and unpair")
+    cases.add_argument("--security", action="store_true", help="Check encrypted and authenticated read permissions")
     args = parser.parse_args()
-    run(args.sim, args.zephyr, args.esp, args.logs, args.security)
+    run(args.sim, args.zephyr, args.esp, args.logs, args.security, args.lifecycle)
     case = "GATT permissions" if args.security else "Device Name"
-    print(f"PASS  Two BTP endpoints, two links, {case}  {args.logs}")
+    case = "three links, authenticated lifecycle" if args.lifecycle else f"two links, {case}"
+    print(f"PASS  Two BTP endpoints, {case}  {args.logs}")

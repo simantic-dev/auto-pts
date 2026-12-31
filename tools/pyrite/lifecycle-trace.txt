@@ -1,0 +1,62 @@
+Pyrite 0.12.0 (92955a8f)   dual.py --lifecycle
+Firmware SHA-256
+c228ebfe86fba207212d803288d0e0fc0e117f2b4f85b37612dc9e5dfa4380cc  build/pyrite/nrf/zephyr/zephyr.elf
+3cedfa2515382ac8bdaa705d0429c603c4fe08320289a5d3df82f9597577383d  build/pyrite/esp/open-radio-btp.elf
+
+AutoPTS console, addresses omitted
+[1] ESP started advertising OpenRadio-5566f5
+    Nordic connected and read OpenRadio-5566f5 over GATT
+    Before encryption (encrypted=16, authenticated=19, CCCD=17)
+    handle=16 ATT=0x05 bytes=0
+    handle=19 ATT=0x05 bytes=0
+    Numeric comparison matched on both hosts
+    Both peers report level 4, Nordic reports a 16-byte key
+    handle=16 ATT=0x00 bytes=16
+    handle=19 ATT=0x00 bytes=16
+    handle=17 ATT=0x00 bytes=2
+    Subscription enabled=True
+    ESP terminated the link, both radios confirmed
+    ESP booted again with the same identity
+[2] ESP started advertising OpenRadio-4fa9ae
+    Nordic connected and read OpenRadio-4fa9ae over GATT
+    Before encryption (encrypted=16, authenticated=19, CCCD=17)
+    handle=16 ATT=0x05 bytes=0
+    handle=19 ATT=0x05 bytes=0
+    Both peers report level 4, Nordic reports a 16-byte key
+    handle=16 ATT=0x00 bytes=16
+    handle=19 ATT=0x00 bytes=16
+    handle=17 ATT=0x00 bytes=2
+    Subscription enabled=True
+    ESP terminated the link, both radios confirmed
+    Both hosts deleted their bond
+    ESP booted again with the same identity
+[3] ESP started advertising OpenRadio-b9722f
+    Nordic connected and read OpenRadio-b9722f over GATT
+    Before encryption (encrypted=16, authenticated=19, CCCD=17)
+    handle=16 ATT=0x05 bytes=0
+    handle=19 ATT=0x05 bytes=0
+    Numeric comparison matched on both hosts
+    Both peers report level 4, Nordic reports a 16-byte key
+    handle=16 ATT=0x00 bytes=16
+    handle=19 ATT=0x00 bytes=16
+    handle=17 ATT=0x00 bytes=2
+    Subscription enabled=False
+    ESP terminated the link, both radios confirmed
+    ESP restored the subscription on link 2
+    After deletion and restart, link 3 used a fresh bond and no prior subscription
+PASS  Two BTP endpoints, three links, authenticated lifecycle  build/lc2
+
+ESP UART0, security events only
+[esp] [2.016945s] (uart0) SEC: known_peer=0
+[esp] [3.868203s] (uart0) SEC: numeric comparison
+[esp] [4.418580s] (uart0) SEC: encrypted bonded=1
+[esp] [4.717047s] (uart0) SEC: subscription written
+[esp] [5.355045s] (uart0) SEC: software restart
+[esp] [6.000388s] (uart0) SEC: known_peer=1
+[esp] [7.600479s] (uart0) SEC: encrypted bonded=1
+[esp] [7.602649s] (uart0) SEC: subscription restored
+[esp] [8.317233s] (uart0) SEC: bond deleted
+[esp] [8.638823s] (uart0) SEC: software restart
+[esp] [9.022882s] (uart0) SEC: known_peer=0
+[esp] [10.874141s] (uart0) SEC: numeric comparison
+[esp] [11.424517s] (uart0) SEC: encrypted bonded=1
