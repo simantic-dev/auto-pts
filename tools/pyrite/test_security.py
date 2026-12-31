@@ -1,6 +1,6 @@
 """Host checks for the AutoPTS permission and bond evidence, without a simulator."""
 
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -61,3 +61,57 @@ def test_restore() -> None:
     ):
         with pytest.raises(RuntimeError, match="bond events"):
             dual.verify_restoration(invalid)
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    (None, None),
+    ("000001", None),
+    ("000001", "000002"),
+    ("123", "123"),
+    ("abc123", "abc123"),
+])
+def test_no_confirmation(left: str | None, right: str | None) -> None:
+    """Do not approve either host on missing, malformed or conflicting ESP and Nordic displays."""
+    pair = Mock(spec=dual.Pair)
+    pair.select_iut.return_value.gap.get_passkey.side_effect = [left, right]
+    with patch.object(dual.btp, "gap_passkey_confirm_response") as confirm:
+        with pytest.raises(RuntimeError, match="numeric comparison"):
+            dual.confirm_numbers(pair, "peripheral", "central")
+        confirm.assert_not_called()
+
+
+def test_numeric_comparison() -> None:
+    """Send confirmations to the correct peer on each worker, including leading zeroes."""
+    pair = Mock(spec=dual.Pair)
+    esp, nordic = Mock(), Mock()
+    pair.select_iut.side_effect = {"esp": esp, "nordic": nordic}.__getitem__
+    esp.gap.get_passkey.return_value = nordic.gap.get_passkey.return_value = "000001"
+    esp.gap.connections = {"central": Mock(addr_type=dual.Addr.le_random)}
+    with patch.object(dual.btp, "gap_passkey_confirm_response") as confirm:
+        dual.confirm_numbers(pair, "peripheral", "central")
+        assert confirm.call_args_list == [
+            call("peripheral", dual.Addr.le_public, "000001"),
+            call("central", dual.Addr.le_random, "000001"),
+        ]
+        assert pair.select_iut.call_args_list == [call("esp"), call("nordic"), call("esp"), call("nordic")]
+
+
+def test_bond_lifecycle() -> None:
+    """Require two restarts, one restore, deletion and a fresh pairing with no old subscription."""
+    events = [
+        "known_peer=0", "numeric comparison", "encrypted bonded=1", "subscription written",
+        "software restart", "known_peer=1", "encrypted bonded=1", "subscription restored",
+        "bond deleted", "software restart", "known_peer=0", "numeric comparison", "encrypted bonded=1",
+    ]
+    log = "".join(f"[esp] [1.23s] (uart0) SEC: {event}\n" for event in events)
+    dual.verify_restoration(log, lifecycle=True)
+    for invalid in (
+        log.replace("software restart", "reset requested", 1),
+        log.replace("bond deleted", "deletion requested"),
+        log.replace("known_peer=1", "known_peer=0"),
+        log.replace("numeric comparison", "other pairing"),
+        log.replace("known_peer=1", "known_peer=1\n[esp] [1.23s] (uart0) SEC: numeric comparison"),
+        log + "[esp] [2.34s] (uart0) SEC: subscription restored\n",
+    ):
+        with pytest.raises(RuntimeError, match="bond events"):
+            dual.verify_restoration(invalid, lifecycle=True)

@@ -1,12 +1,15 @@
 // Bluetooth Tester Protocol peripheral for the Pyrite two-radio demo.
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include "driver/uart.h"
 #include "esp_mac.h"
+#include "esp_system.h"
 #include "nvs_flash.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
+#include "host/ble_sm.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "blecore_nimble.h"
@@ -51,6 +54,7 @@ static int read_name(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *
 
 #define RADIO_UUID(id) BLE_UUID128_DECLARE(id, 0, 0, 0, 0, 0, 0, 0, 0, 0x65, 0x6c, 0x62, 0x6e, 0x65, 0x70, 0x6f)
 
+static atomic_bool connected;
 static uint16_t encrypted_handle;
 static const struct ble_gatt_svc_def services[] = {
     {
@@ -75,6 +79,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         struct ble_gap_conn_desc d;
         if (!event->connect.status && !ble_gap_conn_find(event->connect.conn_handle, &d)) {
             ble_addr_t peer;
+            connected = true;
             int count = 0;
             int rc = ble_store_util_bonded_peers(&peer, &count, 1);
             int known = rc ? -1 : count == 1 && !ble_addr_cmp(&peer, &d.peer_id_addr);
@@ -84,6 +89,16 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 .conn_latency = d.conn_latency, .supervision_timeout = d.supervision_timeout,
             };
             send_frame(GAP, BTP_GAP_EV_DEVICE_CONNECTED, 0, &ev, sizeof(ev));
+        }
+    } else if (event->type == BLE_GAP_EVENT_PASSKEY_ACTION) {
+        struct ble_gap_conn_desc d;
+        if (event->passkey.params.action == BLE_SM_IOACT_NUMCMP &&
+            !ble_gap_conn_find(event->passkey.conn_handle, &d)) {
+            puts("SEC: numeric comparison");
+            struct btp_gap_passkey_confirm_req_ev ev = {
+                .address = d.peer_ota_addr, .passkey = event->passkey.params.numcmp,
+            };
+            send_frame(GAP, BTP_GAP_EV_PASSKEY_CONFIRM_REQ, 0, &ev, sizeof(ev));
         }
     } else if (event->type == BLE_GAP_EVENT_REPEAT_PAIRING) {
         puts("SEC: repeat pairing refused");
@@ -98,12 +113,17 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     } else if (event->type == BLE_GAP_EVENT_ENC_CHANGE) {
         struct ble_gap_conn_desc d;
         if (!event->enc_change.status && !ble_gap_conn_find(event->enc_change.conn_handle, &d)
-                && d.sec_state.encrypted && !d.sec_state.authenticated) {
+                && d.sec_state.encrypted) {
             printf("SEC: encrypted bonded=%d\n", d.sec_state.bonded);
-            struct btp_gap_sec_level_changed_ev ev = { .address = d.peer_ota_addr, .level = 2 };
+            uint8_t level = 2;
+            if (d.sec_state.authenticated) {
+                level = ble_hs_cfg.sm_sc_only && d.sec_state.key_size == 16 ? 4 : 3;
+            }
+            struct btp_gap_sec_level_changed_ev ev = { .address = d.peer_ota_addr, .level = level };
             send_frame(GAP, BTP_GAP_EV_SEC_LEVEL_CHANGED, 0, &ev, sizeof(ev));
         }
     } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
+        connected = false;
         const ble_addr_t *peer = &event->disconnect.conn.peer_ota_addr;
         send_frame(GAP, BTP_GAP_EV_DEVICE_DISCONNECTED, 0, peer, sizeof(*peer));
     }
@@ -149,9 +169,10 @@ static void command(struct header h, const uint8_t *data)
         }
     } else if (h.service == GAP && registered) {
         if (h.opcode == BTP_GAP_READ_SUPPORTED_COMMANDS && !h.len && h.index == NO_INDEX) {
-            uint16_t commands = BIT(BTP_GAP_READ_SUPPORTED_COMMANDS) | BIT(BTP_GAP_READ_CONTROLLER_INFO) |
+            uint32_t commands = BIT(BTP_GAP_READ_SUPPORTED_COMMANDS) | BIT(BTP_GAP_READ_CONTROLLER_INFO) |
                                 BIT(BTP_GAP_START_ADVERTISING) | BIT(BTP_GAP_STOP_ADVERTISING) |
-                                BIT(BTP_GAP_DISCONNECT);
+                                BIT(BTP_GAP_DISCONNECT) | BIT(BTP_GAP_RESET) | BIT(BTP_GAP_UNPAIR) |
+                                BIT(BTP_GAP_SET_IO_CAP) | BIT(BTP_GAP_PASSKEY_CONFIRM);
             return send_frame(GAP, h.opcode, h.index, &commands, sizeof(commands));
         }
         if (h.index == 0 && h.opcode == BTP_GAP_READ_CONTROLLER_INFO && !h.len) {
@@ -162,6 +183,33 @@ static void command(struct header h, const uint8_t *data)
             if (!ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, info.address, NULL)) {
                 return send_frame(GAP, h.opcode, 0, &info, sizeof(info));
             }
+        } else if (h.index == 0 && h.opcode == BTP_GAP_SET_IO_CAP && h.len == 1 &&
+                   data[0] == BTP_GAP_IO_CAP_DISPLAY_YESNO && !ble_gap_adv_active() && !connected) {
+            // The tester uses DisplayYesNo only for authenticated Secure Connections.
+            ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_YESNO;
+            ble_hs_cfg.sm_mitm = 1;
+            ble_hs_cfg.sm_sc_only = 1;
+            return send_frame(GAP, h.opcode, 0, NULL, 0);
+        } else if (h.index == 0 && h.opcode == BTP_GAP_PASSKEY_CONFIRM &&
+                   h.len == sizeof(struct btp_gap_passkey_confirm_cmd) && data[sizeof(ble_addr_t)] <= 1) {
+            ble_addr_t peer;
+            struct ble_gap_conn_desc d;
+            memcpy(&peer, data, sizeof(peer));
+            struct ble_sm_io io = { .action = BLE_SM_IOACT_NUMCMP, .numcmp_accept = data[sizeof(peer)] };
+            if (!ble_gap_conn_find_by_addr(&peer, &d) && !ble_sm_inject_io(d.conn_handle, &io)) {
+                return send_frame(GAP, h.opcode, 0, NULL, 0);
+            }
+        } else if (h.index == 0 && h.opcode == BTP_GAP_UNPAIR && !connected && h.len == sizeof(ble_addr_t)) {
+            ble_addr_t peer;
+            memcpy(&peer, data, sizeof(peer));
+            if (!ble_gap_unpair(&peer)) {
+                puts("SEC: bond deleted");
+                return send_frame(GAP, h.opcode, 0, NULL, 0);
+            }
+        } else if (h.index == 0 && h.opcode == BTP_GAP_RESET && !h.len && !connected && !ble_gap_adv_active()) {
+            send_frame(GAP, h.opcode, 0, NULL, 0);
+            ESP_ERROR_CHECK(uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(500)));
+            esp_restart();
         } else if (h.index == 0 && h.opcode == BTP_GAP_DISCONNECT && h.len == sizeof(ble_addr_t)) {
             struct ble_gap_conn_desc d;
             ble_addr_t peer;
@@ -229,7 +277,10 @@ void app_main(void)
     ESP_ERROR_CHECK(blecore_nimble_init(address));
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.sync_cb = ready;
-    // Just Works. Keep the bond in RAM so the second link can restore encryption.
+    if (esp_reset_reason() == ESP_RST_SW) {
+        puts("SEC: software restart");
+    }
+    // Default to Just Works until the tester requests numeric comparison.
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
     ble_hs_cfg.sm_bonding = 1;
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
